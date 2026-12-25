@@ -1409,7 +1409,12 @@ class MatrixAdapter(BasePlatformAdapter):
             # JSON escaping grows a character at most sixfold (\u00XX).
             fallback = formatted.encode("utf-8")[: max(0, room // 6)].decode("utf-8", "ignore")
             msg_content["body"] = f"* {fallback}…"
-        return await self._send_content_event(chat_id, msg_content)
+        result = await self._send_content_event(chat_id, msg_content)
+        if finalize and result.success:
+            # The finalized text is what the user sees and can quote; keep it resolvable.
+            from gateway import rich_sent_store
+            await rich_sent_store.record_async(chat_id, message_id, formatted)
+        return result
 
     async def send_or_update_status(
         self, chat_id: str, status_key: str, content: str, *, metadata: Optional[dict[str, Any]] = None
