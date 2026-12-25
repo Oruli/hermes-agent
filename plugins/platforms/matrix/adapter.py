@@ -2569,6 +2569,10 @@ class MatrixAdapter(BasePlatformAdapter):
             lambda: self._client.redact(RoomID(room_id), EventID(event_id), reason=reason or None),
             ("Matrix: redacted %s in %s", event_id, room_id), "Matrix: redact error: %s")
 
+    async def delete_message(self, chat_id: str, message_id: str) -> bool:
+        """Delete a sent message by redacting it (Matrix has no hard delete)."""
+        return await self.redact_message(chat_id, message_id, "deleted")
+
     async def create_room(
         self, name: str = "", topic: str = "", invite: Optional[list] = None, is_direct: bool = False,
         preset: str = "private_chat") -> Optional[str]:
