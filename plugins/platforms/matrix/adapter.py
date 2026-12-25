@@ -2491,7 +2491,7 @@ class MatrixAdapter(BasePlatformAdapter):
             from approval.slash_confirm import resolve as resolve_slash_confirm
             result_text = await resolve_slash_confirm(prompt.session_key, prompt.confirm_id, choice)
         except Exception as exc:
-            logger.error("Matrix: failed to resolve slash confirmation from reaction: %s", exc)
+            logger.exception("Matrix: failed to resolve slash confirmation from reaction: %s", exc)
             await self._send_invalid_reaction_feedback(
                 room_id, reacts_to, t(
                     "platform.matrix.picker.failed",
