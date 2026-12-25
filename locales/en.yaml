@@ -1546,6 +1546,12 @@ platform:
       default_name: "Hermes session"
     media:
       image_download_failed: "I couldn't download and upload the image to Matrix. The source URL was not shown because it may contain private tokens."
+    vault_code:
+      body: "Reply to this message with the code. Hermes redacts your reply right away and enters it into the page; the model never sees it."
+      delete_failed: "Couldn't redact your reply here. Please delete it yourself."
+    clarify:
+      multi_hint: "React to toggle a choice, then ✅ to send — or ✏️ to type your own answer."
+      select_at_least_one: "Select at least one choice first."
     approval:
       typed_hint_once: "Reply `!approve` to execute once, or `!deny` to cancel."
       typed_hint_session: "Reply `!approve session` to approve this pattern for the session, `!approve` to execute once, or `!deny` to cancel."

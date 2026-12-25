@@ -41,7 +41,7 @@ import sys
 import time
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from html import escape as _html_escape
 from pathlib import Path
@@ -288,6 +288,33 @@ _MatrixModelPickerPrompt = _MatrixChoicePickerPrompt = _MatrixPickerPrompt
 
 
 @dataclass
+class _MatrixClarifyPrompt:
+    """Tracks a pending Matrix reaction-based clarify prompt (#46490).
+
+    Distinct from the picker prompts: a clarify resolves through
+    ``tools.clarify_gateway`` (keyed by ``clarify_id``) rather than an
+    ``on_selected`` callback, and ✏️ arms free-text capture instead of
+    selecting a value.
+    """
+
+    chat_id: str
+    message_id: str
+    session_key: str
+    clarify_id: str
+    choices: list[str]
+    emoji_to_index: dict[str, int]  # number emoji -> choice index
+    other_emoji: str
+    question: str = ""
+    multi: bool = False
+    selected: set[int] = field(default_factory=set)
+    submit_emoji: str = ""
+    requester_user_id: str | None = None
+    expires_at: float | None = None
+    resolved: bool = False
+    bot_reaction_events: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class _MatrixSlashConfirmPrompt:
     """Pending reaction-based slash-command confirmation (once / always / cancel)."""
     chat_id: str
@@ -298,6 +325,17 @@ class _MatrixSlashConfirmPrompt:
     expires_at: float | None = None
     resolved: bool = False
     bot_reaction_events: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class _MatrixVaultCodePrompt:
+    """Pending browser-vault one-time-code prompt; awaits the card author's reply."""
+    chat_id: str
+    message_id: str
+    user_id: str
+    submit: Any
+    prompt_text: str
+    expires_at: float
 
 
 # The homeserver rejects an event whose JSON exceeds 65,536 bytes (M_TOO_LARGE). Event content stays
@@ -745,6 +783,16 @@ class MatrixAdapter(BasePlatformAdapter):
         self._model_picker_prompts_by_event: dict[str, _MatrixPickerPrompt] = {}
         self._choice_picker_prompts_by_event: dict[str, _MatrixPickerPrompt] = {}
         self._slash_confirm_prompts_by_event: dict[str, _MatrixSlashConfirmPrompt] = {}
+        # Reaction-based clarify prompts (#46490): number emojis pick a choice,
+        # ✏️ arms free-text capture (resolved by the gateway text-intercept).
+        self._clarify_other_emoji = "✏️"
+        self._clarify_submit_emoji = "✅"
+        self._clarify_prompts_by_event: dict[str, _MatrixClarifyPrompt] = {}
+        self._vault_code_prompts: dict[tuple[str, str], _MatrixVaultCodePrompt] = {}
+        self._vault_code_retired: dict[tuple[str, str], str] = {}
+        self._status_message_ids: dict[tuple[str, str], str] = {}
+        self._status_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._status_message_ids_max = 2000
         # Authz lists: scoped env → this profile's YAML (``allowed_users`` / ``ignore_user_patterns``,
         # seeded by the bridge) → empty. Under multiplex os.environ is the DEFAULT profile's allowlist,
         # which must not decide who approves tool calls on a secondary bot.
@@ -1363,6 +1411,136 @@ class MatrixAdapter(BasePlatformAdapter):
             msg_content["body"] = f"* {fallback}…"
         return await self._send_content_event(chat_id, msg_content)
 
+    async def send_or_update_status(
+        self, chat_id: str, status_key: str, content: str, *, metadata: Optional[dict[str, Any]] = None
+    ) -> SendResult:
+        """Send or edit the status bubble owned by ``(chat_id, status_key)``.
+
+        Implements the adapter contract the gateway probes (``_send_or_update_status_coro``):
+        repeated notices for one key replace a single message instead of appending.  The cached
+        id is always the original event — a Matrix edit is a *new* m.replace event id, so it
+        must never replace the key.
+        """
+        key = (str(chat_id), str(status_key))
+        lock = self._status_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._status_locks[key] = lock
+        async with lock:
+            cached_id = self._status_message_ids.get(key)
+            if cached_id is not None:
+                result = await self.edit_message(chat_id, cached_id, content, finalize=True)
+                if result.success:
+                    return result
+                self._status_message_ids.pop(key, None)
+            result = await self.send(chat_id, content, metadata=metadata)
+            if result.success and result.message_id:
+                if len(self._status_message_ids) >= self._status_message_ids_max:
+                    for stale in list(self._status_message_ids)[: self._status_message_ids_max // 2]:
+                        self._status_message_ids.pop(stale, None)
+                self._status_message_ids[key] = str(result.message_id)
+            return result
+
+    async def send_vault_code_prompt(
+        self, chat_id: str, site: str, hint: str, *, user_id: str, submit: Any,
+        timeout_s: float, metadata: Optional[dict[str, Any]] = None
+    ) -> SendResult:
+        """Post the browser-vault one-time-code card; the author's next reply is consumed.
+
+        The gateway detects this optional method (``gateway/session_vault_code_card.py``) and
+        routes browser-vault codes here instead of a chat turn.  Matrix has no private form,
+        so the prompt is a normal message: the author's reply is redacted on receipt, handed
+        to ``submit`` and never becomes a turn.
+        """
+        text = t("platform.shared.vault_code.title", site=site) + "\n" + t("platform.matrix.vault_code.body")
+        if hint:
+            text += "\n" + str(hint)[:300]
+        result = await self.send(chat_id, text, metadata=metadata)
+        if not result.success or not result.message_id:
+            return result
+        key = (str(chat_id), str(result.message_id))
+        self._vault_code_prompts[key] = _MatrixVaultCodePrompt(
+            chat_id=str(chat_id), message_id=str(result.message_id), user_id=str(user_id),
+            submit=submit, prompt_text=text, expires_at=time.monotonic() + max(float(timeout_s), 0.0))
+        asyncio.get_running_loop().call_later(
+            max(float(timeout_s), 0.0),
+            lambda: asyncio.ensure_future(self._retire_matrix_vault_code(key, "ended")))
+        return result
+
+    def _pop_matrix_vault_code(self, key: tuple[str, str]) -> Optional[_MatrixVaultCodePrompt]:
+        prompt = self._vault_code_prompts.pop(key, None)
+        if prompt is not None:
+            self._vault_code_retired[key] = prompt.user_id
+            while len(self._vault_code_retired) > 512:
+                self._vault_code_retired.pop(next(iter(self._vault_code_retired)))
+        return prompt
+
+    async def _retire_matrix_vault_code(self, key: tuple[str, str], outcome: str) -> None:
+        prompt = self._pop_matrix_vault_code(key)
+        if prompt is not None:
+            await self._mark_matrix_vault_code_card(prompt, outcome)
+
+    async def _mark_matrix_vault_code_card(self, prompt: _MatrixVaultCodePrompt, outcome: str) -> None:
+        notice = t("platform.shared.vault_code.submitted_footer" if outcome == "submitted"
+                   else "platform.shared.vault_code.ended")
+        try:
+            await self.edit_message(prompt.chat_id, prompt.message_id, f"{prompt.prompt_text}\n\n{notice}", finalize=True)
+        except Exception:  # health: allow BLE001 -- the card's outcome line is cosmetic; the request is already settled
+            logger.debug("Matrix: vault code card edit failed", exc_info=True)
+
+    async def _match_matrix_vault_code(self, room_id: str, user_id: str, relates_to: dict) -> tuple:
+        """``(live card key or None, is a reply to an ended card)`` for an inbound text."""
+        if not self._vault_code_prompts and not self._vault_code_retired:
+            return None, False
+        reply_to = (relates_to.get("m.in_reply_to") or {}).get("event_id")
+        now = time.monotonic()
+        if reply_to:
+            key = (room_id, str(reply_to))
+            prompt = self._vault_code_prompts.get(key)
+            if prompt is not None and prompt.user_id == user_id:
+                return (key, False) if now < prompt.expires_at else (None, True)
+            if self._vault_code_retired.get(key) == user_id:
+                return None, True
+            return None, False
+        # No reply relation: only a DM's newest live prompt for this author counts.
+        if not await self._is_dm_room(room_id):
+            return None, False
+        live = [k for k, p in self._vault_code_prompts.items()
+                if k[0] == room_id and p.user_id == user_id and now < p.expires_at]
+        return (live[-1] if live else None), False
+
+    async def _consume_matrix_vault_code(self, room_id: str, sender: str, event_id: str,
+                                         body: str, relates_to: dict) -> bool:
+        """True when the message answered a code card: redacted, never a turn."""
+        key, to_ended_card = await self._match_matrix_vault_code(room_id, sender, relates_to)
+        prompt = self._pop_matrix_vault_code(key) if key is not None else None
+        if prompt is None and not to_ended_card:
+            return False
+        code = (body or "").strip()
+        redacted = await self.redact_message(room_id, event_id, "one-time code")
+        accepted = prompt is not None and bool(code) and bool(prompt.submit(code))
+        if not redacted:
+            await self.send(room_id, t("platform.matrix.vault_code.delete_failed"))
+        if prompt is not None:
+            await self._mark_matrix_vault_code_card(prompt, "submitted" if accepted else "ended")
+            logger.info("Matrix: vault code %s for card %s", "submitted" if accepted else "not accepted",
+                        prompt.message_id)
+        else:
+            logger.info("Matrix: dropped a late reply to an ended vault-code card")
+        return True
+
+    async def send_animation(
+        self, chat_id: str, animation_url: str, caption: Optional[str] = None,
+        reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None
+    ) -> SendResult:
+        """Send a GIF as an animated image.
+
+        Matrix has no animation msgtype: animated GIFs are ``m.image`` and clients autoplay
+        them, so this is send_image with the same URL-safety checks and media-size cap.
+        """
+        return await self.send_image(
+            chat_id, animation_url, caption=caption, reply_to=reply_to, metadata=metadata)
+
     async def send_image(
         self, chat_id: str, image_url: str, caption: Optional[str] = None, reply_to: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None) -> SendResult:
@@ -1621,6 +1799,114 @@ class MatrixAdapter(BasePlatformAdapter):
         return await self._send_picker(
             chat_id, lines, emoji_choices, session_key, on_choice_selected, metadata,
             self._choice_picker_prompts_by_event, "choice picker")
+
+    async def send_clarify(
+        self, chat_id: str, question: str, choices: Optional[list], clarify_id: str,
+        session_key: str, metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        """Render a clarify prompt as reaction controls (#46490).
+
+        Multi-choice (``choices`` non-empty): post the question + a numbered
+        choice list, then self-react with 1️⃣.. (one per choice) plus ✏️ for a
+        free-text answer — mirroring the exec-approval / picker reaction idiom.
+        A number reaction resolves the clarify primitive directly; ✏️ flips the
+        entry into text-capture mode so the gateway's platform-agnostic
+        text-intercept picks up the next typed message. A typed reply ("2" or
+        the choice text) also resolves via that same intercept.
+
+        Open-ended (``choices`` empty): delegate to the base implementation,
+        which renders the plain question and arms the same text-intercept.
+        """
+        if not choices:
+            return await super().send_clarify(
+                chat_id=chat_id, question=question, choices=choices, clarify_id=clarify_id,
+                session_key=session_key, metadata=metadata)
+        if not self._client:
+            return SendResult(success=False, error="Not connected")
+
+        # Multi-select clarify (#154195 Telegram parity): the pending entry carries the flag,
+        # the reaction prompt adds a ✅ "Send" control that submits the checked labels.
+        from approval.clarify_gateway import get_pending as _get_clarify_pending
+        _pending = _get_clarify_pending(clarify_id)
+        is_multi = bool(getattr(_pending, "multi_select", False)) and bool(getattr(_pending, "choices", None))
+
+        # One number emoji per choice (clarify caps choices at 4; the picker
+        # reaction tuple supplies 1️⃣..🔟 so a larger list degrades gracefully).
+        number_emojis = _MATRIX_MODEL_PICKER_REACTIONS[: len(choices)]
+        emoji_to_index: dict[str, int] = {}
+        lines = [f"❓ **{question}**", ""]
+        for idx, choice in enumerate(choices):
+            emoji = number_emojis[idx]
+            emoji_to_index[emoji] = idx
+            lines.append(f"{emoji} {'☐ ' if is_multi else ''}{choice}")
+        other_emoji = self._clarify_other_emoji
+        submit_emoji = self._clarify_submit_emoji if is_multi else ""
+        lines.append(f"{other_emoji} Other (type your own answer)")
+        if is_multi:
+            lines.append(f"{submit_emoji} Send the selected choices")
+            lines += ["", t("platform.matrix.clarify.multi_hint")]
+        else:
+            lines += ["", "React to choose, or reply with the number or your own answer."]
+
+        result = await self.send(chat_id, "\n".join(lines), metadata=metadata)
+        if not result.success or not result.message_id:
+            return result
+
+        # Match the gateway waiter deadline: clarify waits on agent.clarify_timeout
+        # via tools.clarify_gateway (default 3600s), not the 300s approval timeout.
+        # Keeping the reaction controls alive for the same interval prevents a tap
+        # after five minutes from expiring while the agent is still blocked.
+        from approval import clarify_gateway as _clarify_mod
+
+        clarify_timeout = _clarify_mod.get_clarify_timeout()
+        prompt = _MatrixClarifyPrompt(
+            chat_id=chat_id, message_id=result.message_id, session_key=session_key,
+            clarify_id=clarify_id, choices=list(choices), emoji_to_index=emoji_to_index,
+            other_emoji=other_emoji, question=question, multi=is_multi, submit_emoji=submit_emoji,
+            requester_user_id=str((metadata or {}).get("requester_user_id") or "") or None,
+            expires_at=time.monotonic() + max(float(clarify_timeout), 0.0))
+        self._clarify_prompts_by_event[result.message_id] = prompt
+
+        seed_emojis = list(emoji_to_index) + [other_emoji] + ([submit_emoji] if submit_emoji else [])
+        for emoji in seed_emojis:
+            try:
+                reaction_event_id = await self._send_reaction(chat_id, result.message_id, emoji)
+                if reaction_event_id:
+                    prompt.bot_reaction_events[emoji] = str(reaction_event_id)
+            except Exception as exc:  # health: allow BLE001 -- best-effort seed reaction: a failed reaction is logged, the prompt still answers via text
+                logger.debug("Matrix: failed to add clarify reaction %s: %s", emoji, exc)
+        return result
+
+    async def retire_clarify_card(self, clarify_id: str, notice: str) -> None:
+        """Retire a settled clarify prompt and redact its seed reactions.
+
+        Gateway hook for a clarify that ended without a reaction tap (typed
+        answer, waiter timeout, session reset, superseding prose). The reaction
+        path already pops its own prompt in ``_resolve_matrix_clarify_reaction``;
+        every other settlement path bypasses the adapter, so without this hook
+        the tracked prompt and the bot's seeded reactions stayed live on a dead
+        prompt. Keyed by ``clarify_id`` so a late call cannot touch a newer
+        prompt; the pop runs before the first await so a tap racing this call is
+        refused. Idempotent: a prompt the reaction path already cleaned up is a
+        no-op.
+
+        Matrix clarify prompts are reaction-controlled text, not editable cards,
+        so retirement redacts the bot's seed reactions (removing the answer path)
+        rather than rewriting the message; the agent produces the next
+        user-facing message, so no notice is posted here.
+        """
+        target_event_id: Optional[str] = None
+        prompt: Optional[_MatrixClarifyPrompt] = None
+        for evt_id, candidate in list(self._clarify_prompts_by_event.items()):
+            if candidate.clarify_id == clarify_id:
+                target_event_id, prompt = evt_id, candidate
+                break
+        if prompt is None or target_event_id is None:
+            return  # Already retired by the reaction path — nothing to do.
+        prompt.resolved = True
+        self._clarify_prompts_by_event.pop(target_event_id, None)
+        logger.debug("Matrix: retired settled clarify prompt %s (clarify_id=%s, session=%s)",
+                     target_event_id, clarify_id, prompt.session_key)
+        await self._redact_bot_clarify_reactions(prompt.chat_id, prompt)
 
     _SLASH_CONFIRM_REACTIONS = {"✅": "once", "♾️": "always", "❎": "cancel"}
     _SLASH_CONFIRM_EMOJI = ("✅", "♾️", "❎")
@@ -1945,6 +2231,10 @@ class MatrixAdapter(BasePlatformAdapter):
         # m.notice is the conventional bot-response msgtype; ignoring it prevents bot-to-bot loops.
         if msgtype == "m.notice" and not self._process_notices:
             return
+        if msgtype in ("m.text", "m.notice"):
+            body = source_content.get("body")
+            if isinstance(body, str) and await self._consume_matrix_vault_code(room_id, sender, event_id, body, relates_to):
+                return
         if msgtype in ("m.image", "m.audio", "m.video", "m.file"):
             await self._handle_media_message(room_id, sender, event_id, event_ts, source_content, relates_to, msgtype)
         elif msgtype in ("m.text", "m.notice"):
@@ -2164,7 +2454,32 @@ class MatrixAdapter(BasePlatformAdapter):
             room_id, sender, event_id, body, source_content, relates_to, ctx=ctx, message_type=msg_type,
             media_urls=media_urls, media_types=[media_type] if media_urls else None, media_msgtype=msgtype)
         if msg_event is not None:
+            self._pair_with_pending_text(msg_event)
             await self.handle_message(msg_event)
+
+    def _pair_with_pending_text(self, media_event: MessageEvent) -> bool:
+        """Fold a pending text-only batch from the same sender into this media turn.
+
+        A user often types a short question and sends the photo a moment later: the text
+        batch's quiet period would flush the question on its own, and the picture would
+        arrive as a second turn.  The pending text is absorbed into the media event so the
+        turn sees both.
+        """
+        key = self._text_batch_key(media_event)
+        pending = self._pending_text_batches.get(key)
+        if pending is None or pending.message_type != MessageType.TEXT or pending.media_urls:
+            return False
+        if str(pending.source.user_id) != str(media_event.source.user_id):
+            return False
+        task = self._pending_text_batch_tasks.get(key)
+        if task is not None and not task.done():
+            task.cancel()
+        self._pending_text_batches.pop(key, None)
+        pending_text = (pending.text or "").strip()
+        if pending_text:
+            media_event.text = (pending_text + "\n\n" + (media_event.text or "")).strip()
+        logger.debug("Matrix: paired pending text with media event %s", media_event.message_id)
+        return True
 
     @staticmethod
     def _classify_inbound_media(
@@ -2352,6 +2667,23 @@ class MatrixAdapter(BasePlatformAdapter):
     async def _redact_reaction(self, room_id: str, reaction_event_id: str, reason: str = "") -> bool:
         return await self.redact_message(room_id, reaction_event_id, reason)
 
+    def _schedule_reaction_redaction(self, room_id: str, reaction_event_id: str, reason: str = "") -> None:
+        """Redact a reaction after a short delay so message delivery settles."""
+
+        async def _redact_later() -> None:
+            try:
+                if self._reaction_redaction_delay_seconds:
+                    await asyncio.sleep(self._reaction_redaction_delay_seconds)
+                if not await self._redact_reaction(room_id, reaction_event_id, reason):
+                    logger.debug("Matrix: failed to redact reaction %s", reaction_event_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("Matrix: delayed reaction redaction failed for %s", reaction_event_id, exc_info=True)
+        task = asyncio.create_task(_redact_later())
+        self._reaction_redaction_tasks.add(task)
+        task.add_done_callback(self._reaction_redaction_tasks.discard)
+
     def on_processing_abandoned(self, event: MessageEvent) -> None:
         if not event.message_id:
             return
@@ -2384,7 +2716,7 @@ class MatrixAdapter(BasePlatformAdapter):
         try:
             from hermes_cli.lifecycle import has_hook
             return has_hook("gateway_platform_event")
-        except Exception:
+        except Exception:  # health: allow BLE001 -- optional hook-registry lookup; a missing hook means no subscriber
             return False
 
     async def _emit_matrix_platform_event(
@@ -2424,8 +2756,14 @@ class MatrixAdapter(BasePlatformAdapter):
         new_content = source_content.get("m.new_content")
         new_content = new_content if isinstance(new_content, dict) else source_content
         raw_text = new_content.get("body")
+        if not isinstance(raw_text, str):
+            # Spec requires a fallback body in m.new_content, but tolerate clients that omit it.
+            raw_text = source_content.get("body")
         text = raw_text[:8192] if isinstance(raw_text, str) else None
-        edited_at = datetime.fromtimestamp(event_ts, tz=timezone.utc).isoformat() if event_ts else None
+        try:
+            edited_at = datetime.fromtimestamp(event_ts, tz=UTC).isoformat() if event_ts else None
+        except (OverflowError, OSError, ValueError):
+            edited_at = None
         await self._emit_matrix_platform_event(
             "message_edited",
             {"chat_id": room_id, "message_id": str(target_id), "thread_id": None,
@@ -2458,8 +2796,9 @@ class MatrixAdapter(BasePlatformAdapter):
             {"emojis": [key] if key else [], "custom_emoji_ids": [], "chat_id": room_id,
              "message_id": str(reacts_to), "thread_id": None},
             room_id=room_id, sender=sender, message_id=str(reacts_to) or None)
-        for handler in (self._handle_approval_reaction, self._handle_model_picker_reaction,
-                        self._handle_choice_picker_reaction, self._handle_slash_confirm_reaction):
+        for handler in (self._handle_approval_reaction, self._handle_clarify_reaction,
+                        self._handle_model_picker_reaction, self._handle_choice_picker_reaction,
+                        self._handle_slash_confirm_reaction):
             if await handler(room_id, reacts_to, key, sender):
                 return
 
@@ -2553,7 +2892,7 @@ class MatrixAdapter(BasePlatformAdapter):
             from approval.slash_confirm import resolve as resolve_slash_confirm
             result_text = await resolve_slash_confirm(prompt.session_key, prompt.confirm_id, choice)
         except Exception as exc:
-            logger.error("Matrix: failed to resolve slash confirmation from reaction: %s", exc)
+            logger.exception("Matrix: failed to resolve slash confirmation from reaction: %s", exc)
             await self._send_invalid_reaction_feedback(
                 room_id, reacts_to, t(
                     "platform.matrix.picker.failed",
@@ -2593,6 +2932,117 @@ class MatrixAdapter(BasePlatformAdapter):
             await self.send(room_id, t("platform.matrix.picker.failed", action=t(verbs[1]), error=str(exc)),
                             reply_to=reacts_to)
         return True
+
+    async def _handle_clarify_reaction(self, room_id: str, reacts_to: str, key: str, sender: str) -> bool:
+        """Resolve a pending clarify prompt from a reaction (#46490). True if it was the target."""
+        prompt = self._clarify_prompts_by_event.get(reacts_to)
+        if not prompt or prompt.resolved:
+            return False
+        if room_id != prompt.chat_id:
+            return True
+        if self._matrix_prompt_expired(prompt):
+            await self._expire_matrix_clarify_prompt(room_id, reacts_to, prompt)
+            return True
+        if not await self._validate_matrix_prompt_reactor(room_id, reacts_to, sender, prompt, "clarify"):
+            return True
+        await self._resolve_matrix_clarify_reaction(room_id, reacts_to, sender, key, prompt)
+        return True
+
+    async def _resolve_matrix_clarify_reaction(
+        self, room_id: str, target_event_id: str, sender: str, key: str, prompt: _MatrixClarifyPrompt,
+    ) -> None:
+        """Resolve a clarify reaction: a number picks a choice, ✏️ arms text capture."""
+        from approval import clarify_gateway as _clarify_mod
+
+        # ✏️ → text-capture mode; the gateway's platform-agnostic text-intercept
+        # resolves the clarify from the user's next typed message.
+        if key == prompt.other_emoji:
+            if not _clarify_mod.mark_awaiting_text(prompt.clarify_id):
+                # Entry evicted (clarify_timeout) or gateway restarted between ask and tap.
+                await self._finalize_expired_clarify(room_id, target_event_id, prompt)
+                return
+            await self._send_invalid_reaction_feedback(
+                room_id, target_event_id, "✏️ Type your answer and I'll use it as your response.")
+            return
+
+        if prompt.multi and key == prompt.submit_emoji:
+            labels = [str(prompt.choices[i]).strip() for i in sorted(prompt.selected) if i < len(prompt.choices)]
+            if not labels:
+                await self._send_invalid_reaction_feedback(
+                    room_id, target_event_id, t("platform.matrix.clarify.select_at_least_one"))
+                return
+            try:
+                if _clarify_mod.resolve_gateway_clarify(prompt.clarify_id, json.dumps(labels, ensure_ascii=False)):
+                    prompt.resolved = True
+                    self._clarify_prompts_by_event.pop(target_event_id, None)
+                    logger.info("Matrix reaction resolved multi-select clarify (id=%s, count=%d)",
+                                prompt.clarify_id, len(labels))
+                    await self._redact_bot_clarify_reactions(room_id, prompt)
+                else:
+                    await self._finalize_expired_clarify(room_id, target_event_id, prompt)
+            except Exception as exc:  # health: allow BLE001 -- resolve boundary: any failure is logged, mirroring the approval reaction handler
+                logger.exception("Failed to resolve multi-select clarify from Matrix reaction: %s", exc)
+            return
+
+        idx = prompt.emoji_to_index.get(key)
+        if idx is None or not (0 <= idx < len(prompt.choices)):
+            await self._send_invalid_reaction_feedback(
+                room_id, target_event_id, "That reaction is not one of the available choices.")
+            return
+
+        if prompt.multi:
+            prompt.selected.symmetric_difference_update({idx})
+            await self._edit_matrix_clarify_prompt(room_id, prompt)
+            return
+
+        choice_text = str(prompt.choices[idx])
+        try:
+            if _clarify_mod.resolve_gateway_clarify(prompt.clarify_id, choice_text):
+                prompt.resolved = True
+                self._clarify_prompts_by_event.pop(target_event_id, None)
+                logger.info("Matrix reaction resolved clarify (id=%s, choice_index=%s)",
+                            prompt.clarify_id, idx)
+                logger.debug("Matrix clarify choice (id=%s, user=%s): %.100r",
+                             prompt.clarify_id, sender, choice_text)
+                # Redact the bot's seed reactions, leaving only the user's.
+                await self._redact_bot_clarify_reactions(room_id, prompt)
+            else:
+                # Entry evicted / gateway restarted — surface expiry.
+                await self._finalize_expired_clarify(room_id, target_event_id, prompt)
+        except Exception as exc:  # health: allow BLE001 -- resolve boundary: any failure is logged, mirroring the approval reaction handler
+            logger.error("Failed to resolve gateway clarify from Matrix reaction: %s", exc)
+
+    async def _edit_matrix_clarify_prompt(self, room_id: str, prompt: _MatrixClarifyPrompt) -> None:
+        """Redraw a multi-select clarify prompt with its current ticks."""
+        lines = [f"❓ **{prompt.question}**", ""]
+        for emoji, idx in prompt.emoji_to_index.items():
+            mark = "☑" if idx in prompt.selected else "☐"
+            lines.append(f"{emoji} {mark} {prompt.choices[idx]}")
+        lines.append(f"{prompt.other_emoji} Other (type your own answer)")
+        lines.append(f"{prompt.submit_emoji} Send the selected choices")
+        lines += ["", t("platform.matrix.clarify.multi_hint")]
+        await self.edit_message(room_id, prompt.message_id, "\n".join(lines), finalize=True)
+
+    async def _expire_matrix_clarify_prompt(
+        self, room_id: str, target_event_id: str, prompt: _MatrixClarifyPrompt,
+    ) -> None:
+        await self._finalize_expired_clarify(room_id, target_event_id, prompt)
+
+    async def _finalize_expired_clarify(
+        self, room_id: str, target_event_id: str, prompt: _MatrixClarifyPrompt,
+    ) -> None:
+        prompt.resolved = True
+        self._clarify_prompts_by_event.pop(target_event_id, None)
+        await self._redact_bot_clarify_reactions(room_id, prompt)
+        await self._send_invalid_reaction_feedback(
+            room_id, target_event_id,
+            "This clarify prompt has expired. Send a new request if you still want to answer.")
+
+    async def _redact_bot_clarify_reactions(self, room_id: str, prompt: _MatrixClarifyPrompt) -> None:
+        """Redact the bot's seeded clarify reactions (delayed), leaving only the user's."""
+        for emoji, evt_id in prompt.bot_reaction_events.items():
+            self._schedule_reaction_redaction(room_id, evt_id, "clarify resolved")
+            logger.debug("Matrix: scheduled bot clarify reaction redaction %s (%s)", emoji, evt_id)
 
     def _matrix_prompt_expired(self, prompt: Any) -> bool:
         expires_at = getattr(prompt, "expires_at", None)
