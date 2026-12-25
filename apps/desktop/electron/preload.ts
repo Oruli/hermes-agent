@@ -7,6 +7,7 @@ import type { LaunchFacts } from './feature-flags'
 import type { GatewayServiceBridge, GatewayServiceStatus } from './gateway-service-types'
 import type { HudModifierApi, HudModifierStatus } from './hud-modifier-types'
 import type { PortalAgentAccessBridge } from './portal-agent-access-types'
+import type { PortalConnectorRulesBridge } from './portal-connector-rules-types'
 import type { UserDeviceBridge } from './user-device/bridge-types'
 import { customWindowControlsEnabled } from './window-controls'
 
@@ -656,6 +657,10 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
     followDefault: (agentId, profile) => ipcRenderer.invoke('hermes:portal-agent-access:follow-default', agentId, profile),
     agentsAt: urls => ipcRenderer.invoke('hermes:portal-agent-access:agents-at', urls)
   } satisfies PortalAgentAccessBridge,
+  portalConnectorRules: {
+    saveTools: change => ipcRenderer.invoke('hermes:portal-connector-rules:save-tools', change),
+    turnAppOn: connector => ipcRenderer.invoke('hermes:portal-connector-rules:turn-app-on', connector)
+  } satisfies PortalConnectorRulesBridge,
   portalGrants: {
     read: requestId => ipcRenderer.invoke('hermes:portal-grants:read', requestId),
     approve: approval => ipcRenderer.invoke('hermes:portal-grants:approve', approval),

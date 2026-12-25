@@ -10,21 +10,15 @@ import type {
   PortalAccessProfile,
   PortalAgentAccessBridge
 } from './portal-agent-access-types'
-import type { PortalGrantsDeps } from './portal-grants'
 import type { PortalGrantPermissions } from './portal-grants-types'
+import { createPersonRequest, type PortalPersonDeps } from './portal-person-request'
 
-export interface PortalAgentAccessDeps extends Pick<PortalGrantsDeps, 'accessToken' | 'portalBaseUrl'> {
+export interface PortalAgentAccessDeps extends PortalPersonDeps {
   /** The Cloud agent this app's own Portal login found at a gateway address, or null. */
   agentIdFor: (url: string) => null | string
-  request: (
-    url: string,
-    options: {
-      bearer: string
-      body?: { permissions: PortalGrantPermissions }
-      method: 'DELETE' | 'GET' | 'PUT'
-    }
-  ) => Promise<JsonCacheValue>
 }
+
+const GRANTS = '/api/v1/grants'
 
 function invalid(): never {
   throw new Error('Invalid agent access data for Nous Portal.')
@@ -115,31 +109,9 @@ function accountOf(value: JsonCacheValue): PortalAccessAccount {
 }
 
 export function createPortalAgentAccess(deps: PortalAgentAccessDeps): PortalAgentAccessBridge {
-  const base = () => `${deps.portalBaseUrl()}/api/v1/grants`
-  const profilePath = (agentId: string, profile: string) => `/agents/${id(agentId)}/profiles/${profileName(profile)}`
-
-  /** One request on the person's login, renewed once if the Portal refuses it. Null: no login is left. */
-  async function send(path: string, options: { method: 'GET' } | Write) {
-    const bearer = await deps.accessToken()
-
-    if (!bearer) {
-      return null
-    }
-
-    const attempt = (token: string) => deps.request(base() + path, { ...options, bearer: token })
-
-    try {
-      return { answer: await attempt(bearer) }
-    } catch (error) {
-      if (readStatusCode(error) !== 401) {
-        throw error
-      }
-    }
-
-    const renewed = await deps.accessToken({ forceRefresh: true, rejectedAccessToken: bearer })
-
-    return renewed && renewed !== bearer ? { answer: await attempt(renewed) } : null
-  }
+  const send = createPersonRequest(deps)
+  const profilePath = (agentId: string, profile: string) =>
+    `${GRANTS}/agents/${id(agentId)}/profiles/${profileName(profile)}`
 
   async function write(path: string, options: Write): Promise<PortalAccessApplied> {
     const sent = await send(path, options).catch(unreadable)
@@ -156,7 +128,7 @@ export function createPortalAgentAccess(deps: PortalAgentAccessDeps): PortalAgen
   return {
     async read() {
       try {
-        const sent = await send('', { method: 'GET' })
+        const sent = await send(GRANTS, { method: 'GET' })
 
         if (!sent) {
           return { kind: 'signed-out' }
